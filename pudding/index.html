@@ -150,7 +150,9 @@
         <button id="btnJoin">参加する</button>
       </div>
       <div id="onlineMsg">部屋を作る人は「部屋を作る」、<br>相手はコードを入れて「参加する」</div>
+      <div id="hostHint" class="hidden" style="font-size:13.5px;font-weight:700;color:#ffd93d;margin-top:8px;line-height:1.55">コードは口頭で伝えて、この画面を開いたまま待ってね（他のアプリに切り替えると切れることがあります）</div>
     </div>
+    <div style="font-size:12.5px;color:#9d94d8;line-height:1.55;margin:2px 4px 8px">オンライン協力では、直接つなげない場合に公開の中継サーバーを経由します。送るのはゲームの状態と操作だけで、個人情報は送りません。参加にはコードが必要です。</div>
     <button class="modeBtn" id="btnCpu">CPUと協力<small>CPUが反対側を持ってくれる</small></button>
     <button class="modeBtn" id="btnLocal">1台で二人<small>左が青・右が赤、同時に指で持とう</small></button>
     <div class="rules">
@@ -177,8 +179,9 @@
 
 <div class="overlay hidden" id="disconnectOverlay">
   <div class="panel">
-    <div class="resultTitle">接続が切れたよ</div>
-    <div class="sub">相手との接続が切れました。<br>メニューに戻って、もう一度部屋を作るか、<br>コードを入れて参加し直してね。</div>
+    <div class="resultTitle" id="discTitle">接続が切れたよ</div>
+    <div class="sub" id="discText">相手との接続が切れました。</div>
+    <button class="bigBtn hidden" id="btnDiscReconnect">再接続する</button>
     <button class="bigBtn" id="btnDiscMenu">メニューへ</button>
   </div>
 </div>
@@ -901,18 +904,216 @@ function setTarget(idx,x,y){
   if(mode==="online"&&role==="guest") sendGuestTarget();
 }
 
-/* online (PeerJS, inlined above) */
+/* online (PeerJS direct + MQTT relay fallback, PeerJS inlined above) */
 var peer=null, conn=null, roomCode=null;
-var peerSession=0, joinTimer=null, createRetries=0;
-var lastStateAt=0, lastEventSeqSeen=0, guestTargetSentAt=0;
+var peerSession=0, matchStarted=false;
+var lastStateAt=0, lastEventSeqSeen=0, guestTargetSentAt=0, hostStaleShown=false, guestStaleShown=false;
 var PEER_PREFIX="pudding2p-";
+/* NAT越え用に明示するICE設定（同梱PeerJSの標準値。TURNはUDPが止められた回線向けにTCPも併記） */
+var PEER_CONFIG={
+  iceServers:[
+    {urls:"stun:stun.l.google.com:19302"},
+    {urls:["turn:eu-0.turn.peerjs.com:3478","turn:us-0.turn.peerjs.com:3478",
+           "turn:eu-0.turn.peerjs.com:3478?transport=tcp",
+           "turn:us-0.turn.peerjs.com:3478?transport=tcp"],
+     username:"peerjs",credential:"peerjsp"}
+  ],
+  sdpSemantics:"unified-plan"
+};
+/* 接続が切れても同じコードで復帰するための状態 */
+var hostTimer=null, hostAttempts=0, hostEverOpened=false, hostReconnecting=false;
+var hostFatal=false, hostGaveUp=false, hostPeerSince=0, hostIdTaken=0, hostCodeChanges=0;
+var hostRecoveryStart=0, hostForceRecreate=false;
+var guestTimer=null, guestAttempt=0, guestJoining=false, guestDeadline=0;
+var guestSawUnavailable=false, guestSawIce=false, guestJoinStart=0;
+var guestPhaseText="相手の部屋を探しています…", joinWindowMs=28000;
+/* 中継（MQTT over WebSocket）フォールバック用の状態 */
+var MQTT_BROKERS=["wss://broker.emqx.io:8084/mqtt","wss://test.mosquitto.org:8081/mqtt"];
+var transport=null, mqttClients=[], mqttReconnectTimers=[null,null], mqttRestart=null;
+var guestClientId=null, guestSeq=0, guestMqttActive=false, guestMqttBroker=-1;
+var guestHelloTimer=null, guestHbTimer=null, guestDeadlineTimer=null, guestSkipPeer=false;
+var hostGuestId=null, hostGuestBroker=-1, hostGuestConfirmed=false;
+var lastGuestMsgAt=0, lastGuestSeq=0;
 function peerAvailable(){ return typeof window.Peer!=="undefined"; }
+function mqttTopic(code,who){ return "futari-games/pudding/"+code+"/"+who; }
+function closeMqttClients(){
+  for(var i=0;i<mqttReconnectTimers.length;i++){
+    if(mqttReconnectTimers[i]){ clearTimeout(mqttReconnectTimers[i]); mqttReconnectTimers[i]=null; }
+  }
+  mqttClients.forEach(function(c){ if(c) c.close(); });
+  mqttClients=[];
+}
 function cleanupPeer(){
   peerSession++;
-  if(joinTimer){ clearTimeout(joinTimer); joinTimer=null; }
+  if(hostTimer){ clearTimeout(hostTimer); hostTimer=null; }
+  if(guestTimer){ clearTimeout(guestTimer); guestTimer=null; }
+  guestAttempt++; guestJoining=false; guestMqttActive=false; guestMqttBroker=-1;
+  if(guestHelloTimer){ clearInterval(guestHelloTimer); guestHelloTimer=null; }
+  if(guestHbTimer){ clearInterval(guestHbTimer); guestHbTimer=null; }
+  if(guestDeadlineTimer){ clearTimeout(guestDeadlineTimer); guestDeadlineTimer=null; }
+  closeMqttClients(); mqttRestart=null;
+  transport=null; guestClientId=null; guestSeq=0;
+  hostGuestId=null; hostGuestBroker=-1; hostGuestConfirmed=false;
+  lastGuestMsgAt=0; lastGuestSeq=0; hostStaleShown=false; guestStaleShown=false;
+  hostAttempts=0; hostEverOpened=false; hostReconnecting=false;
+  hostFatal=false; hostGaveUp=false; hostIdTaken=0; hostCodeChanges=0;
+  hostRecoveryStart=0; hostForceRecreate=false;
   try{ if(conn) conn.close(); }catch(e){}
   try{ if(peer) peer.destroy(); }catch(e){}
   conn=null; peer=null;
+}
+/* --- 最小MQTT 3.1.1クライアント（QoS0、WebSocket経由） --- */
+function mqttEncodeLength(len){
+  var out=[];
+  do{
+    var b=len%128; len=Math.floor(len/128);
+    if(len>0) b|=0x80;
+    out.push(b);
+  }while(len>0);
+  return out;
+}
+function mqttEncodeString(str){
+  var bytes=new TextEncoder().encode(str);
+  var out=[(bytes.length>>8)&255,bytes.length&255];
+  for(var i=0;i<bytes.length;i++) out.push(bytes[i]);
+  return out;
+}
+function mqttPacket(firstByte,body){
+  var head=[firstByte].concat(mqttEncodeLength(body.length));
+  var out=new Uint8Array(head.length+body.length);
+  out.set(head,0); out.set(body,head.length);
+  return out;
+}
+function mqttEncodeConnect(clientId){
+  var body=[].concat(mqttEncodeString("MQTT"),[4,0x02,0,30],mqttEncodeString(clientId));
+  return mqttPacket(0x10,body);
+}
+function mqttEncodeSubscribe(topic,packetId){
+  var body=[(packetId>>8)&255,packetId&255].concat(mqttEncodeString(topic),[0]);
+  return mqttPacket(0x82,body);
+}
+function mqttEncodePublish(topic,payloadText){
+  var payload=new TextEncoder().encode(payloadText);
+  var body=mqttEncodeString(topic);
+  for(var i=0;i<payload.length;i++) body.push(payload[i]);
+  return mqttPacket(0x30,body);
+}
+function mqttParsePackets(buf){
+  var packets=[], offset=0;
+  while(offset<buf.length){
+    var first=buf[offset], idx=offset+1, len=0, mult=1, complete=false;
+    while(idx<buf.length){
+      var b=buf[idx++];
+      len+=(b&127)*mult; mult*=128;
+      if(!(b&128)){ complete=true; break; }
+      if(mult>128*128*128) break;
+    }
+    if(!complete||idx+len>buf.length) break;
+    var body=buf.subarray(idx,idx+len);
+    var type=first>>4;
+    var pkt={type:type};
+    if(type===2&&body.length>=2) pkt.returnCode=body[1];
+    if(type===3&&body.length>=2){
+      var tlen=(body[0]<<8)|body[1];
+      if(2+tlen<=body.length){
+        pkt.topic=new TextDecoder().decode(body.subarray(2,2+tlen));
+        var pstart=2+tlen;
+        if(((first>>1)&3)>0) pstart+=2; /* QoS>0はパケットID分を飛ばす */
+        pkt.payloadText=new TextDecoder().decode(body.subarray(pstart));
+      }
+    }
+    packets.push(pkt);
+    offset=idx+len;
+  }
+  return {packets:packets,rest:buf.subarray(offset)};
+}
+function createMqttClient(url,subscribeTopic,onMessage,onState){
+  var client={url:url,ready:false,closed:false,ws:null,pingTimer:null,buf:new Uint8Array(0)};
+  var ws;
+  try{ ws=new WebSocket(url,["mqtt"]); }
+  catch(e){ setTimeout(function(){ onState("close"); },0); return client; }
+  client.ws=ws;
+  ws.binaryType="arraybuffer";
+  ws.onopen=function(){
+    if(client.closed) return;
+    var cid="pud"+Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-4);
+    try{ ws.send(mqttEncodeConnect(cid)); }catch(e){}
+  };
+  ws.onmessage=function(ev){
+    if(client.closed) return;
+    var chunk=new Uint8Array(ev.data);
+    var merged=new Uint8Array(client.buf.length+chunk.length);
+    merged.set(client.buf,0); merged.set(chunk,client.buf.length);
+    var parsed=mqttParsePackets(merged);
+    client.buf=new Uint8Array(parsed.rest);
+    parsed.packets.forEach(function(pkt){
+      if(pkt.type===2){ /* CONNACK */
+        if(pkt.returnCode===0){
+          client.ready=true;
+          try{ ws.send(mqttEncodeSubscribe(subscribeTopic,1)); }catch(e){}
+          client.pingTimer=setInterval(function(){
+            if(client.ready&&ws.readyState===1){
+              try{ ws.send(mqttPacket(0xC0,[])); }catch(e){}
+            }
+          },20000);
+          onState("ready");
+        }else{
+          onState("close");
+          try{ ws.close(); }catch(e){}
+        }
+      }else if(pkt.type===3&&pkt.topic===subscribeTopic&&pkt.payloadText!=null){
+        var msg=null;
+        try{ msg=JSON.parse(pkt.payloadText); }catch(e){}
+        if(msg) onMessage(msg);
+      }
+    });
+  };
+  ws.onerror=function(){};
+  ws.onclose=function(){
+    var wasReady=client.ready;
+    client.ready=false;
+    if(client.pingTimer){ clearInterval(client.pingTimer); client.pingTimer=null; }
+    if(!client.closed) onState("close",wasReady);
+  };
+  client.send=function(topic,obj){
+    if(!client.ready||!ws||ws.readyState!==1) return false;
+    try{ ws.send(mqttEncodePublish(topic,JSON.stringify(obj))); return true; }
+    catch(e){ return false; }
+  };
+  client.close=function(){
+    if(client.closed) return;
+    client.closed=true; client.ready=false;
+    if(client.pingTimer){ clearInterval(client.pingTimer); client.pingTimer=null; }
+    try{ if(ws&&ws.readyState===1) ws.send(mqttPacket(0xE0,[])); }catch(e){}
+    try{ if(ws) ws.close(); }catch(e){}
+  };
+  return client;
+}
+function startMqttClientAt(session,idx,subscribeTopic,onMessage,onReady){
+  var client=createMqttClient(MQTT_BROKERS[idx],subscribeTopic,
+    function(msg){ if(session===peerSession) onMessage(idx,msg); },
+    function(state){
+      if(session!==peerSession) return;
+      if(state==="ready"){ if(onReady) onReady(idx); return; }
+      /* 切れたら少し待って同じ中継先へつなぎ直す（部屋・参加が続く間） */
+      if(mqttClients[idx]!==client) return;
+      mqttClients[idx]=null;
+      if(mqttReconnectTimers[idx]) clearTimeout(mqttReconnectTimers[idx]);
+      mqttReconnectTimers[idx]=setTimeout(function(){
+        mqttReconnectTimers[idx]=null;
+        if(session!==peerSession) return;
+        if(mode!=="online"||!roomCode) return;
+        if(role==="guest"&&!guestJoining&&transport!=="mqtt") return;
+        if(role==="guest"&&transport==="mqtt"&&idx!==guestMqttBroker) return;
+        startMqttClientAt(session,idx,subscribeTopic,onMessage,onReady);
+      },2500+idx*1000);
+    });
+  mqttClients[idx]=client;
+  return client;
+}
+function mqttPublishTo(idx,topic,obj){
+  var c=mqttClients[idx];
+  return !!(c&&c.send(topic,obj));
 }
 function snapshot(){
   return {t:"state",pace:paceKey,stage:G.stage,phase:G.phase,
@@ -925,7 +1126,17 @@ function snapshot(){
     events:G.events};
 }
 function sendState(){
-  if(mode!=="online"||role!=="host"||!conn||!conn.open||!G) return;
+  if(mode!=="online"||role!=="host"||!G) return;
+  if(transport==="mqtt"){
+    var snap=snapshot(), topic=mqttTopic(roomCode,"host"), sent=false;
+    if(hostGuestConfirmed&&hostGuestBroker>=0)
+      sent=mqttPublishTo(hostGuestBroker,topic,snap);
+    if(!sent){
+      for(var i=0;i<MQTT_BROKERS.length;i++) mqttPublishTo(i,topic,snap);
+    }
+    return;
+  }
+  if(!conn||!conn.open) return;
   try{ conn.send(snapshot()); }catch(e){}
 }
 function applySnapshot(m){
@@ -955,7 +1166,7 @@ function applySnapshot(m){
   G.cherries=m.cherries; G.cherryCount=m.cherryCount; G.falling=m.falling||[];
   G.time=m.time; G.totalTime=m.totalTime; G.flops=m.flops; G.cat=m.cat;
   G.clearInfo=m.clearInfo; G.totalScore=m.totalScore; G.stageScores=m.stageScores;
-  lastStateAt=performance.now();
+  lastStateAt=performance.now(); guestStaleShown=false;
   $("disconnectOverlay").classList.add("hidden");
   (m.events||[]).forEach(function(ev){
     if(ev.seq>lastEventSeqSeen){ lastEventSeqSeen=ev.seq; showPopup(ev.text); }
@@ -964,113 +1175,568 @@ function applySnapshot(m){
   if(G.phase==="playing") hideResult();
   updateHUD();
 }
+function sendToHost(obj){
+  if(transport==="mqtt"){
+    obj.id=guestClientId; obj.seq=++guestSeq;
+    if(guestMqttBroker>=0&&mqttPublishTo(guestMqttBroker,mqttTopic(roomCode,"guest"),obj))
+      return;
+    for(var i=0;i<MQTT_BROKERS.length;i++)
+      if(mqttPublishTo(i,mqttTopic(roomCode,"guest"),obj)) return;
+    return;
+  }
+  if(conn&&conn.open){ try{ conn.send(obj); }catch(e){} }
+}
 function sendGuestTarget(){
   var now=performance.now();
   if(now-guestTargetSentAt<33) return;
   guestTargetSentAt=now;
-  if(conn&&conn.open){
-    try{ conn.send({t:"target",x:G.targets[myIndex].x,y:G.targets[myIndex].y}); }catch(e){}
-  }
+  sendToHost({t:"target",x:G.targets[myIndex].x,y:G.targets[myIndex].y});
 }
 function onlineMsg(text,isErr){
   var el=$("onlineMsg");
   el.innerHTML=text;
   el.classList.toggle("err",!!isErr);
 }
-function createRoom(){
+function showHostHint(show){
+  var el=$("hostHint");
+  if(el) el.classList.toggle("hidden",!show);
+}
+function startOnlineAsHost(){
+  matchStarted=true; hostStaleShown=false;
+  $("menuOverlay").classList.add("hidden");
+  $("disconnectOverlay").classList.add("hidden");
+  startStage(1,false);
+  sendState();
+  setStatus("つながった！二人でそーっと運ぼう");
+}
+function resumeOnlineAsHost(){
+  hostStaleShown=false;
+  $("disconnectOverlay").classList.add("hidden");
+  sendState();
+  setStatus("つながった！二人でそーっと運ぼう");
+}
+function handleGuestMessage(m,via,brokerIdx){
+  if(!m) return;
+  if(via==="mqtt"){
+    if(!hostGuestId||m.id!==hostGuestId) return;
+    lastGuestMsgAt=Date.now();
+    if(brokerIdx>=0&&(m.t==="confirm"||m.t==="target"||m.t==="hb")){
+      hostGuestBroker=brokerIdx; hostGuestConfirmed=true;
+    }
+    if(typeof m.seq==="number"){
+      if(m.seq<=lastGuestSeq) return;
+      lastGuestSeq=m.seq;
+    }
+  }
+  if(m.t==="target"&&G){ G.targets[1].x=clamp(m.x,4,W-4); G.targets[1].y=clamp(m.y,6,H-4); }
+  else if(m.t==="hello"){ sendState(); }
+  else if(m.t==="next"){ hostNext(); }
+  else if(m.t==="again"){ startStage(1,false); sendState(); }
+  else if(m.t==="retry"){ hostRetry(); }
+}
+function handleMqttGuestMessage(session,brokerIdx,m){
+  if(session!==peerSession||role!=="host"||!m) return;
+  if(m.t==="hello"){
+    if(transport==="peer"&&conn&&conn.open) return;
+    var now=Date.now();
+    if(hostGuestId&&m.id!==hostGuestId&&now-lastGuestMsgAt<4000){
+      mqttPublishTo(brokerIdx,mqttTopic(roomCode,"host"),{t:"busy",id:m.id});
+      return;
+    }
+    var isNewGuest=(hostGuestId!==m.id);
+    hostGuestId=m.id; hostGuestBroker=brokerIdx;
+    if(isNewGuest){ hostGuestConfirmed=false; lastGuestSeq=0; }
+    lastGuestMsgAt=now;
+    transport="mqtt";
+    mqttPublishTo(brokerIdx,mqttTopic(roomCode,"host"),{t:"ack",id:m.id});
+    if(!matchStarted||!G) startOnlineAsHost();
+    else resumeOnlineAsHost();
+    return;
+  }
+  handleGuestMessage(m,"mqtt",brokerIdx);
+}
+function startHostMqtt(session){
+  var onMessage=function(idx,msg){ handleMqttGuestMessage(session,idx,msg); };
+  mqttRestart={session:session,topic:mqttTopic(roomCode,"guest"),onMessage:onMessage,onReady:null};
+  for(var i=0;i<MQTT_BROKERS.length;i++)
+    startMqttClientAt(session,i,mqttRestart.topic,onMessage,null);
+}
+/* --- 部屋を作る側 --- */
+function createRoom(codeOverride){
   if(!peerAvailable()){ onlineMsg("接続の準備ができていないよ。ページを開き直してね。",true); return; }
   cleanupPeer();
   var session=peerSession;
-  mode="online"; role="host"; myIndex=0;
-  roomCode=String(Math.floor(100000+Math.random()*900000));
+  mode="online"; role="host"; myIndex=0; matchStarted=false;
+  roomCode=(typeof codeOverride==="string"&&/^[0-9]{6}$/.test(codeOverride))?
+    codeOverride:String(Math.floor(100000+Math.random()*900000));
+  hostRecoveryStart=Date.now();
+  var rc=$("roomCode");
+  rc.textContent="------"; rc.classList.remove("hidden");
   onlineMsg("部屋を作っているよ…");
-  peer=new window.Peer(PEER_PREFIX+roomCode);
-  peer.on("open",function(){
-    if(session!==peerSession) return;
+  showHostHint(true);
+  setStatus("相手の参加を待っているよ");
+  createHostPeer(session);
+  /* 直接接続がだめな相手でも入れるよう、中継でも最初から待ち受ける */
+  startHostMqtt(session);
+}
+function hostShowWaiting(){
+  if(roomCode){
     var rc=$("roomCode");
     rc.textContent=roomCode; rc.classList.remove("hidden");
+  }
+  showHostHint(true);
+}
+function hostShowReconnecting(){
+  hostReconnecting=true;
+  if(!hostRecoveryStart) hostRecoveryStart=Date.now();
+  if(!matchStarted){
+    hostShowWaiting();
+    onlineMsg("再接続中…この画面のまま待ってね。");
+  }
+  setStatus("相手の参加を待っているよ");
+}
+function hostRecovered(session){
+  if(session!==peerSession) return;
+  if(hostTimer){ clearTimeout(hostTimer); hostTimer=null; }
+  hostAttempts=0; hostIdTaken=0; hostReconnecting=false; hostGaveUp=false;
+  hostRecoveryStart=0; hostForceRecreate=false;
+  if(!matchStarted){
+    hostShowWaiting();
     onlineMsg("この6桁コードを相手に伝えてね。<br>相手が参加すると始まるよ。");
-    setStatus("相手の参加を待っているよ");
-  });
-  peer.on("connection",function(c){
-    if(session!==peerSession) return;
-    if(conn&&conn.open){ try{c.close();}catch(e){} return; }
-    conn=c;
-    wireConn(session);
-  });
-  peer.on("error",function(err){
-    if(session!==peerSession) return;
-    if(err&&err.type==="unavailable-id"&&createRetries<5){
-      createRetries++; createRoom(); return;
+  }
+  setStatus(matchStarted?"つながった！二人でそーっと運ぼう":"相手の参加を待っているよ");
+}
+function hostGiveUp(session,msg){
+  if(session!==peerSession) return;
+  hostGaveUp=true; hostReconnecting=false; hostForceRecreate=false;
+  if(hostTimer){ clearTimeout(hostTimer); hostTimer=null; }
+  if(!matchStarted) onlineMsg(msg,true);
+  setStatus("モードを選んでね");
+}
+function scheduleHostRecovery(session,delay){
+  if(session!==peerSession||hostFatal||hostGaveUp) return;
+  if(hostTimer) clearTimeout(hostTimer);
+  hostTimer=setTimeout(function(){ hostTimer=null; attemptHostRecovery(session); },delay);
+}
+function attemptHostRecovery(session){
+  if(session!==peerSession||mode!=="online"||role!=="host"||!roomCode||hostFatal||hostGaveUp) return;
+  if(peer&&peer.open&&!hostForceRecreate){ hostRecovered(session); return; }
+  hostShowReconnecting();
+  if(hostRecoveryStart&&Date.now()-hostRecoveryStart>90000){
+    hostGiveUp(session,"再接続できませんでした。電波の良いところで、もう一度「部屋を作る」を押してね。");
+    return;
+  }
+  /* 接続手続き中のピアは少し待つ。長く止まっていたら作り直す */
+  if(peer&&!peer.destroyed&&!peer.disconnected&&peer.open!==true&&!hostForceRecreate){
+    if(Date.now()-hostPeerSince<9000){ scheduleHostRecovery(session,2000); return; }
+  }
+  if(peer&&!peer.destroyed&&(hostForceRecreate||(!peer.disconnected&&!peer.open))){
+    var old=peer; peer=null; hostForceRecreate=false;
+    try{ old.destroy(); }catch(e){}
+  }
+  hostAttempts++;
+  if(hostAttempts>30){
+    hostGiveUp(session,"再接続できませんでした。電波の良いところで、もう一度「部屋を作る」を押してね。");
+    return;
+  }
+  if(peer&&!peer.destroyed&&peer.disconnected){
+    hostPeerSince=Date.now();
+    try{ peer.reconnect(); }
+    catch(e){
+      var p2=peer; peer=null;
+      try{ p2.destroy(); }catch(e2){}
+      createHostPeer(session);
     }
-    onlineMsg("部屋を作れなかったよ。もう一度試してね。",true);
+  }else if(!peer||peer.destroyed){
+    createHostPeer(session);
+  }
+  var delays=[1200,1800,2500,3500,5000,6000];
+  scheduleHostRecovery(session,delays[Math.min(hostAttempts-1,delays.length-1)]);
+}
+function createHostPeer(session){
+  var myPeer=new window.Peer(PEER_PREFIX+roomCode,{config:PEER_CONFIG});
+  peer=myPeer; hostPeerSince=Date.now();
+  myPeer.on("open",function(){
+    if(session!==peerSession||peer!==myPeer) return;
+    hostEverOpened=true;
+    hostRecovered(session);
+  });
+  myPeer.on("connection",function(c){
+    if(session!==peerSession||peer!==myPeer) return;
+    setupHostConn(c,session);
+  });
+  myPeer.on("disconnected",function(){
+    if(session!==peerSession||peer!==myPeer||hostFatal||hostGaveUp) return;
+    hostShowReconnecting();
+    scheduleHostRecovery(session,hostIdTaken>0?1500:600);
+  });
+  myPeer.on("close",function(){
+    if(session!==peerSession||peer!==myPeer) return;
+    peer=null;
+    if(hostFatal||hostGaveUp) return;
+    hostShowReconnecting();
+    scheduleHostRecovery(session,hostIdTaken>0?1500:1000);
+  });
+  myPeer.on("error",function(err){
+    if(session!==peerSession||peer!==myPeer||hostFatal) return;
+    var type=err&&err.type;
+    if(type==="unavailable-id"){
+      hostIdTaken++;
+      if(!hostEverOpened&&hostIdTaken>=3&&hostCodeChanges<2){
+        /* 他の部屋とコードが重なった場合は新しいコードで作り直す（中継の待ち受けも移す） */
+        hostCodeChanges++; hostIdTaken=0; hostAttempts=0; hostRecoveryStart=Date.now();
+        roomCode=String(100000+Math.floor(Math.random()*900000));
+        $("roomCode").textContent="------";
+        onlineMsg("部屋を作っているよ…");
+        closeMqttClients();
+        startHostMqtt(session);
+        scheduleHostRecovery(session,300);
+        return;
+      }
+      /* 自分の前の接続がまだ残っているだけのことがあるので、同じコードで繰り返す */
+      hostShowReconnecting();
+      scheduleHostRecovery(session,1500);
+      return;
+    }
+    if(type==="network"||type==="socket-error"||type==="socket-closed"||
+       type==="server-error"||type==="disconnected"){
+      hostShowReconnecting();
+      scheduleHostRecovery(session,900);
+      return;
+    }
+    if(type==="peer-unavailable") return;
+    hostFatal=true;
+    hostGiveUp(session,"接続できませんでした。電波の良いところでもう一度試してね。");
+  });
+  /* openが来ないまま止まった場合の見張り（openで解除される） */
+  scheduleHostRecovery(session,7000);
+}
+function setupHostConn(c,session){
+  if(conn&&conn.open&&c!==conn){ try{c.close();}catch(e){} return; }
+  if(conn&&conn!==c){ try{conn.close();}catch(e){} }
+  conn=c;
+  c.on("open",function(){
+    if(session!==peerSession||conn!==c) return;
+    if(transport==="mqtt"&&Date.now()-lastGuestMsgAt<8000){ try{c.close();}catch(e){} return; }
+    transport="peer";
+    if(!matchStarted||!G) startOnlineAsHost();
+    else resumeOnlineAsHost();
+  });
+  c.on("data",function(m){
+    if(session!==peerSession||conn!==c||!m) return;
+    handleGuestMessage(m,"peer",-1);
+  });
+  c.on("close",function(){
+    if(session!==peerSession||conn!==c) return;
+    conn=null;
+    if(transport==="peer") transport=null;
+    if(matchStarted&&G&&G.phase!=="finished"){
+      showDisconnect("接続が切れたよ",
+        "相手との接続が切れました。相手がもう一度同じコード（"+roomCode+"）で参加すると、続きから再開できます。この画面のまま待ってね。",
+        false);
+    }else if(peer&&peer.open){
+      onlineMsg("この6桁コードを相手に伝えてね。<br>相手が参加すると始まるよ。");
+    }
+  });
+  c.on("iceStateChanged",function(state){
+    if(session!==peerSession||conn!==c||matchStarted) return;
+    if(state==="checking"||state==="disconnected")
+      onlineMsg("相手が参加しようとしています…通信路を作っています…");
+    else if(state==="failed")
+      onlineMsg("直接つなげませんでした。中継経由の参加を待っています…この画面のまま待ってね。");
+  });
+  c.on("error",function(){
+    if(session!==peerSession||conn!==c||matchStarted) return;
+    onlineMsg("直接つなげませんでした。中継経由の参加を待っています…この画面のまま待ってね。");
   });
 }
-function joinRoom(code){
+/* --- 参加する側 --- */
+function joinRoom(code,isReconnect){
   if(!peerAvailable()){ onlineMsg("接続の準備ができていないよ。ページを開き直してね。",true); return; }
   cleanupPeer();
   var session=peerSession;
-  mode="online"; role="guest"; myIndex=1;
-  roomCode=code;
-  onlineMsg("部屋 "+code+" につないでいるよ…");
-  peer=new window.Peer();
-  peer.on("open",function(){
-    if(session!==peerSession) return;
-    conn=peer.connect(PEER_PREFIX+code,{reliable:true});
-    wireConn(session);
-    joinTimer=setTimeout(function(){
-      if(session!==peerSession) return;
-      if(!lastStateAt||performance.now()-lastStateAt>11000){
-        onlineMsg("部屋が見つからなかったよ。<br>コードが合っているか、相手が部屋を作っているか確認してね。",true);
-        cleanupPeer(); mode="menu"; role=null;
+  mode="online"; role="guest"; myIndex=1; roomCode=code;
+  if(!isReconnect){ matchStarted=false; lastStateAt=0; lastEventSeqSeen=0; }
+  guestJoining=true; guestSawUnavailable=false; guestSawIce=false;
+  guestPhaseText="相手の部屋を探しています…";
+  guestClientId="g"+Math.random().toString(36).slice(2,12);
+  guestJoinStart=Date.now();
+  guestDeadline=guestJoinStart+joinWindowMs;
+  $("btnJoin").disabled=true;
+  showHostHint(false);
+  showJoinProgress(isReconnect);
+  scheduleGuestDeadline(session,code,isReconnect);
+  /* 中継へ切り替えたときにすぐ使えるよう、先につないでおく */
+  startGuestMqtt(session,code,isReconnect);
+  if(guestSkipPeer){
+    guestSkipPeer=false;
+    activateMqttFallback(session,code,isReconnect,"skip");
+  }else{
+    attemptJoin(session,code,isReconnect);
+  }
+}
+function showJoinProgress(isReconnect){
+  var remain=Math.max(0,Math.ceil((guestDeadline-Date.now())/1000));
+  var msg=guestPhaseText+"（あと約"+remain+"秒）<br>相手が部屋の画面を開いたままか確認してね。";
+  onlineMsg(msg);
+  if(isReconnect&&matchStarted) $("discText").innerHTML=msg;
+  setStatus(guestPhaseText);
+}
+function attemptJoin(session,code,isReconnect){
+  if(session!==peerSession||!guestJoining) return;
+  if(Date.now()>=guestDeadline){ finishJoinFailed(session,code,isReconnect); return; }
+  showJoinProgress(isReconnect);
+  var attempt=++guestAttempt;
+  var myPeer=new window.Peer({config:PEER_CONFIG});
+  peer=myPeer;
+  var attemptDone=false;
+  function failPeerPhase(reason){
+    if(attemptDone) return;
+    attemptDone=true;
+    if(session!==peerSession||attempt!==guestAttempt||!guestJoining) return;
+    if(reason==="unavailable") guestSawUnavailable=true;
+    if(reason==="ice") guestSawIce=true;
+    if(guestTimer){ clearTimeout(guestTimer); guestTimer=null; }
+    if(conn){ try{conn.close();}catch(e){} conn=null; }
+    try{ myPeer.destroy(); }catch(e){}
+    if(peer===myPeer) peer=null;
+    /* 直接接続がだめなら中継経由に切り替える（相手は中継でも待ち受けている） */
+    activateMqttFallback(session,code,isReconnect,reason);
+  }
+  /* 直接接続は約6秒まで。開かなければ中継へ切り替える */
+  guestTimer=setTimeout(function(){ guestTimer=null; failPeerPhase("timeout"); },6000);
+  myPeer.on("open",function(){
+    if(session!==peerSession||attempt!==guestAttempt||attemptDone) return;
+    var myConn=null;
+    try{ myConn=myPeer.connect(PEER_PREFIX+code,{reliable:true}); }catch(e){}
+    if(!myConn){ failPeerPhase("network"); return; }
+    conn=myConn;
+    guestSawIce=true;
+    guestPhaseText="相手が見つかりました。通信路を作っています…";
+    showJoinProgress(isReconnect);
+    myConn.on("iceStateChanged",function(state){
+      if(session!==peerSession||attempt!==guestAttempt||conn!==myConn||!guestJoining) return;
+      if(state==="failed"){
+        failPeerPhase("ice");
+      }else if(state==="disconnected"){
+        guestPhaseText="通信が不安定です。つなぎ直しています…";
+        showJoinProgress(isReconnect);
+      }else if(state==="checking"||state==="connected"||state==="completed"){
+        guestPhaseText=(state==="checking")?
+          "相手が見つかりました。通信路を作っています…":
+          "つながりました。まもなく始まるよ…";
+        showJoinProgress(isReconnect);
       }
-    },12000);
-  });
-  peer.on("error",function(err){
-    if(session!==peerSession) return;
-    if(err&&err.type==="peer-unavailable"){
-      onlineMsg("そのコードの部屋が見つからないよ。<br>6桁の数字を確認してね。",true);
-      cleanupPeer(); mode="menu"; role=null;
-    }else{
-      onlineMsg("つなげなかったよ。もう一度試してね。",true);
-    }
-  });
-}
-function wireConn(session){
-  conn.on("open",function(){
-    if(session!==peerSession) return;
-    if(joinTimer){ clearTimeout(joinTimer); joinTimer=null; }
-    lastStateAt=performance.now();
-    if(role==="host"){
-      $("menuOverlay").classList.add("hidden");
-      startStage(1,false);
-      sendState();
-      setStatus("つながった！二人でそーっと運ぼう");
-    }else{
-      try{ conn.send({t:"hello"}); }catch(e){}
+    });
+    myConn.on("open",function(){
+      if(session!==peerSession||attempt!==guestAttempt||conn!==myConn) return;
+      if(transport==="mqtt"){ try{myConn.close();}catch(e){} return; }
+      attemptDone=true; guestJoining=false; transport="peer"; matchStarted=true;
+      if(guestTimer){ clearTimeout(guestTimer); guestTimer=null; }
+      if(guestDeadlineTimer){ clearTimeout(guestDeadlineTimer); guestDeadlineTimer=null; }
+      closeMqttClients(); mqttRestart=null;
+      lastStateAt=performance.now(); guestStaleShown=false;
+      $("btnJoin").disabled=false;
+      onlineMsg("つながったよ！");
+      $("disconnectOverlay").classList.add("hidden");
+      try{ myConn.send({t:"hello"}); }catch(e){}
       setStatus("つながった！まもなく始まるよ");
-    }
-  });
-  conn.on("data",function(m){
-    if(session!==peerSession||!m) return;
-    if(role==="host"){
-      if(m.t==="target"&&G){ G.targets[1].x=clamp(m.x,4,W-4); G.targets[1].y=clamp(m.y,6,H-4); }
-      else if(m.t==="hello"){ sendState(); }
-      else if(m.t==="next"){ hostNext(); }
-      else if(m.t==="again"){ startStage(1,false); sendState(); }
-      else if(m.t==="retry"){ hostRetry(); }
-    }else{
+    });
+    myConn.on("data",function(m){
+      if(session!==peerSession||conn!==myConn||!m) return;
       if(m.t==="state") applySnapshot(m);
-    }
+    });
+    myConn.on("close",function(){
+      if(session!==peerSession||conn!==myConn) return;
+      conn=null;
+      if(guestJoining) failPeerPhase("network");
+      else if(matchStarted&&G&&G.phase!=="finished"){
+        if(transport==="peer") transport=null;
+        showDisconnect("接続が切れたよ",
+          "相手との接続が切れました。相手が部屋の画面を開いたままなら、再接続で続きから遊べます。",
+          true);
+      }
+    });
+    myConn.on("error",function(){ if(guestJoining) failPeerPhase("ice"); });
   });
-  conn.on("close",function(){
-    if(session!==peerSession) return;
-    if(mode==="online"&&G&&G.phase!=="finished"){
-      $("disconnectOverlay").classList.remove("hidden");
-    }
+  myPeer.on("disconnected",function(){
+    if(session!==peerSession||attempt!==guestAttempt||attemptDone) return;
+    if(guestJoining) failPeerPhase("network");
   });
-  conn.on("error",function(){});
+  myPeer.on("error",function(err){
+    if(session!==peerSession||attempt!==guestAttempt||attemptDone) return;
+    var type=err&&err.type;
+    if(type==="peer-unavailable") failPeerPhase("unavailable");
+    else failPeerPhase("network");
+  });
 }
+function scheduleGuestDeadline(session,code,isReconnect){
+  if(guestDeadlineTimer) clearTimeout(guestDeadlineTimer);
+  guestDeadlineTimer=setTimeout(function(){
+    guestDeadlineTimer=null;
+    if(session===peerSession&&guestJoining) finishJoinFailed(session,code,isReconnect);
+  },Math.max(0,guestDeadline-Date.now()));
+}
+function sendGuestHello(code){
+  for(var i=0;i<MQTT_BROKERS.length;i++)
+    mqttPublishTo(i,mqttTopic(code,"guest"),{t:"hello",id:guestClientId});
+}
+function startGuestMqtt(session,code,isReconnect){
+  var onMessage=function(idx,msg){ handleMqttHostMessage(session,idx,msg,code,isReconnect); };
+  var onReady=function(idx){
+    if(session!==peerSession) return;
+    if(guestMqttActive||transport==="mqtt") sendGuestHello(code);
+  };
+  mqttRestart={session:session,topic:mqttTopic(code,"host"),onMessage:onMessage,onReady:onReady};
+  for(var i=0;i<MQTT_BROKERS.length;i++)
+    startMqttClientAt(session,i,mqttRestart.topic,onMessage,onReady);
+}
+function activateMqttFallback(session,code,isReconnect,reason){
+  if(session!==peerSession||!guestJoining||transport||guestMqttActive) return;
+  guestMqttActive=true;
+  guestPhaseText=(reason==="unavailable")?
+    "相手の部屋を中継サーバー経由で探しています…":
+    "直接つなげなかったので、中継サーバー経由で探しています…";
+  guestDeadline=Math.min(guestJoinStart+60000,
+    Math.max(guestDeadline,Date.now()+30000));
+  scheduleGuestDeadline(session,code,isReconnect);
+  showJoinProgress(isReconnect);
+  sendGuestHello(code);
+  if(guestHelloTimer) clearInterval(guestHelloTimer);
+  guestHelloTimer=setInterval(function(){
+    if(session!==peerSession||!guestJoining){
+      clearInterval(guestHelloTimer); guestHelloTimer=null; return;
+    }
+    sendGuestHello(code);
+    showJoinProgress(isReconnect);
+  },2000);
+}
+function lockGuestMqtt(session,brokerIdx,code){
+  if(transport==="mqtt") return;
+  transport="mqtt"; guestMqttBroker=brokerIdx; guestJoining=false; matchStarted=true;
+  if(guestTimer){ clearTimeout(guestTimer); guestTimer=null; }
+  if(guestDeadlineTimer){ clearTimeout(guestDeadlineTimer); guestDeadlineTimer=null; }
+  if(guestHelloTimer){ clearInterval(guestHelloTimer); guestHelloTimer=null; }
+  for(var i=0;i<MQTT_BROKERS.length;i++){
+    if(i!==brokerIdx){
+      if(mqttReconnectTimers[i]){ clearTimeout(mqttReconnectTimers[i]); mqttReconnectTimers[i]=null; }
+      if(mqttClients[i]){ mqttClients[i].close(); mqttClients[i]=null; }
+    }
+  }
+  mqttPublishTo(brokerIdx,mqttTopic(code,"guest"),{t:"confirm",id:guestClientId});
+  if(guestHbTimer) clearInterval(guestHbTimer);
+  guestHbTimer=setInterval(function(){
+    if(session!==peerSession||transport!=="mqtt"){
+      clearInterval(guestHbTimer); guestHbTimer=null; return;
+    }
+    mqttPublishTo(guestMqttBroker,mqttTopic(code,"guest"),{t:"hb",id:guestClientId});
+  },3000);
+  lastStateAt=performance.now(); guestStaleShown=false;
+  $("btnJoin").disabled=false;
+  onlineMsg("つながったよ！");
+  $("disconnectOverlay").classList.add("hidden");
+  setStatus("つながった！まもなく始まるよ");
+}
+function handleMqttHostMessage(session,brokerIdx,m,code,isReconnect){
+  if(session!==peerSession||role!=="guest"||!m) return;
+  if(m.t==="ack"&&m.id===guestClientId){
+    if(guestJoining) lockGuestMqtt(session,brokerIdx,code);
+    return;
+  }
+  if(m.t==="busy"&&m.id===guestClientId&&guestJoining){
+    guestJoining=false;
+    if(guestDeadlineTimer){ clearTimeout(guestDeadlineTimer); guestDeadlineTimer=null; }
+    if(guestHelloTimer){ clearInterval(guestHelloTimer); guestHelloTimer=null; }
+    closeMqttClients(); mqttRestart=null;
+    joinFailed("その部屋は対戦中です。コードを確認してね。",isReconnect);
+    return;
+  }
+  if(m.t==="state"){
+    if(guestJoining&&transport!=="peer") lockGuestMqtt(session,brokerIdx,code);
+    if(transport==="mqtt") applySnapshot(m);
+  }
+}
+function finishJoinFailed(session,code,isReconnect){
+  if(session!==peerSession) return;
+  guestJoining=false;
+  if(guestTimer){ clearTimeout(guestTimer); guestTimer=null; }
+  if(guestHelloTimer){ clearInterval(guestHelloTimer); guestHelloTimer=null; }
+  closeMqttClients(); mqttRestart=null;
+  try{ if(conn) conn.close(); }catch(e){}
+  try{ if(peer) peer.destroy(); }catch(e){}
+  conn=null; peer=null;
+  if(guestMqttActive)
+    joinFailed("中継サーバー経由でもつながりませんでした。コードが合っているか、相手が部屋の画面を開いたままか、電波の良いところか確認して、もう一度試してね。",isReconnect);
+  else if(guestSawIce)
+    joinFailed("相手は見つかりましたが、通信路が作れませんでした。Wi-Fiとモバイル通信を切り替えるか、電波の良いところでもう一度試してね。",isReconnect);
+  else if(guestSawUnavailable)
+    joinFailed("そのコードの部屋が見つかりませんでした。コードが合っているか、相手が部屋の画面を開いたままか確認して、もう一度試してね。",isReconnect);
+  else
+    joinFailed("つながりませんでした。電波の良いところで、相手が部屋の画面を開いたままか確認して、もう一度試してね。",isReconnect);
+}
+function joinFailed(msg,isReconnect){
+  $("btnJoin").disabled=false;
+  if(isReconnect&&matchStarted){
+    showDisconnect("再接続できませんでした",
+      msg+" 相手が部屋の画面を開いたままか確認して、もう一度試してね。",true);
+  }else{
+    onlineMsg(msg,true);
+    setStatus("モードを選んでね");
+    mode="menu"; role=null;
+  }
+}
+function showDisconnect(title,text,canReconnect){
+  $("discTitle").textContent=title;
+  $("discText").textContent=text;
+  $("btnDiscReconnect").classList.toggle("hidden",!canReconnect);
+  $("disconnectOverlay").classList.remove("hidden");
+}
+/* 画面に戻ってきたときの復帰（iOSで裏に回ると接続が切れるため） */
+function onPageReturn(force){
+  if(guestJoining){
+    guestDeadline=Math.max(guestDeadline,Date.now()+15000);
+    if(role==="guest"&&roomCode)
+      scheduleGuestDeadline(peerSession,roomCode,matchStarted);
+  }
+  /* 中継の接続が裏で切れていたら張り直す */
+  if(mode==="online"&&roomCode&&mqttRestart&&mqttRestart.session===peerSession){
+    for(var i=0;i<MQTT_BROKERS.length;i++){
+      if(mqttClients[i]||mqttReconnectTimers[i]) continue;
+      if(role==="guest"&&!guestJoining&&!(transport==="mqtt"&&i===guestMqttBroker)) continue;
+      startMqttClientAt(peerSession,i,mqttRestart.topic,mqttRestart.onMessage,mqttRestart.onReady);
+    }
+  }
+  if(mode!=="online"||role!=="host"||!roomCode||hostFatal) return;
+  var connOpen=!!(conn&&conn.open);
+  if(!peer||peer.destroyed||peer.disconnected){
+    hostAttempts=0; hostGaveUp=false; hostRecoveryStart=Date.now();
+    hostShowReconnecting();
+    scheduleHostRecovery(peerSession,150);
+  }else if(!peer.open){
+    if(force||Date.now()-hostPeerSince>4000){
+      hostAttempts=0; hostGaveUp=false; hostRecoveryStart=Date.now();
+      hostForceRecreate=true;
+      hostShowReconnecting();
+      scheduleHostRecovery(peerSession,150);
+    }
+  }else if(force&&!connOpen&&transport!=="mqtt"){
+    /* 見た目は接続中でも、裏にいる間に部屋が消えていることがあるので登録し直す */
+    hostAttempts=0; hostGaveUp=false; hostRecoveryStart=Date.now();
+    hostShowReconnecting();
+    try{ peer.disconnect(); }catch(e){}
+    scheduleHostRecovery(peerSession,250);
+  }
+}
+var hiddenAt=0;
+document.addEventListener("visibilitychange",function(){
+  if(document.visibilityState==="hidden"){ hiddenAt=Date.now(); return; }
+  var away=hiddenAt?Date.now()-hiddenAt:0;
+  hiddenAt=0;
+  onPageReturn(away>3000);
+});
+window.addEventListener("focus",function(){ onPageReturn(false); });
+window.addEventListener("pageshow",function(e){ onPageReturn(!!(e&&e.persisted)); });
+
 function hostNext(){
   if(!G) return;
   if(G.phase==="clear"){ startStage(G.stage+1,true); sendState(); }
@@ -1102,16 +1768,16 @@ $("paceSeg").addEventListener("click",function(e){
 $("btnOnline").addEventListener("click",function(){
   $("onlinePanel").classList.toggle("hidden");
 });
-$("btnCreate").addEventListener("click",function(){ createRetries=0; createRoom(); });
+$("btnCreate").addEventListener("click",function(){ createRoom(); });
 $("btnJoin").addEventListener("click",function(){
   var code=$("codeInput").value.replace(/\D/g,"");
   if(code.length!==6){ onlineMsg("6桁の数字を入れてね。",true); return; }
-  lastStateAt=0; lastEventSeqSeen=0;
-  joinRoom(code);
+  joinRoom(code,false);
 });
 function startLocalMode(m){
   cleanupPeer();
-  mode=m; role=null; myIndex=0;
+  mode=m; role=null; myIndex=0; matchStarted=false; roomCode=null;
+  showHostHint(false); $("btnJoin").disabled=false;
   $("menuOverlay").classList.add("hidden");
   $("disconnectOverlay").classList.add("hidden");
   startStage(1,false);
@@ -1122,7 +1788,8 @@ $("btnCpu").addEventListener("click",function(){ startLocalMode("cpu"); });
 $("btnLocal").addEventListener("click",function(){ startLocalMode("local"); });
 function toMenu(){
   cleanupPeer();
-  mode="menu"; role=null; G=null; pointers={};
+  mode="menu"; role=null; G=null; pointers={}; matchStarted=false; roomCode=null;
+  showHostHint(false); $("btnJoin").disabled=false;
   $("menuOverlay").classList.remove("hidden");
   $("disconnectOverlay").classList.add("hidden");
   hideResult();
@@ -1137,11 +1804,12 @@ function toMenu(){
 $("btnMenu").addEventListener("click",toMenu);
 $("btnResultMenu").addEventListener("click",toMenu);
 $("btnDiscMenu").addEventListener("click",toMenu);
+$("btnDiscReconnect").addEventListener("click",function(){ if(roomCode) joinRoom(roomCode,true); });
 $("btnRetry").addEventListener("click",function(){
   if(!G||mode==="menu") return;
   if(mode==="online"){
     if(role==="host") hostRetry();
-    else if(conn&&conn.open) conn.send({t:"retry"});
+    else sendToHost({t:"retry"});
   }else{
     if(G.phase==="clear"||G.phase==="finished") return;
     hostRetry();
@@ -1149,14 +1817,14 @@ $("btnRetry").addEventListener("click",function(){
 });
 $("btnNext").addEventListener("click",function(){
   if(mode==="online"&&role==="guest"){
-    if(conn&&conn.open) conn.send({t:"next"});
+    sendToHost({t:"next"});
     hideResult(); setStatus("相手の操作を待っているよ");
   }else if(mode==="online"){ hostNext(); }
   else if(G&&G.phase==="clear"){ startStage(G.stage+1,true); }
 });
 $("btnAgain").addEventListener("click",function(){
   if(mode==="online"&&role==="guest"){
-    if(conn&&conn.open) conn.send({t:"again"});
+    sendToHost({t:"again"});
     hideResult(); setStatus("相手の操作を待っているよ");
   }else{
     startStage(1,false);
@@ -1181,6 +1849,22 @@ function loop(ts){
     G.wobPhase+=dt*(6+G.wobble*0.14);
     updateFalling(dt);
   }
+  if(mode==="online"&&role==="host"&&transport==="mqtt"&&matchStarted&&G&&G.phase!=="finished"&&!hostStaleShown){
+    if(lastGuestMsgAt&&Date.now()-lastGuestMsgAt>8000){
+      hostStaleShown=true;
+      showDisconnect("接続が切れたよ",
+        "相手との接続が切れました。相手がもう一度同じコード（"+roomCode+"）で参加すると、続きから再開できます。この画面のまま待ってね。",
+        false);
+    }
+  }
+  if(mode==="online"&&role==="guest"&&matchStarted&&G&&G.phase!=="finished"&&!guestStaleShown){
+    if(lastStateAt&&performance.now()-lastStateAt>6000){
+      guestStaleShown=true;
+      showDisconnect("通信が止まっているよ",
+        "相手の画面が止まっているかもしれません。相手が部屋の画面を開いたままなら、再接続で続きから遊べます。",
+        true);
+    }
+  }
   hudAcc+=dt;
   if(hudAcc>0.12){ hudAcc=0; updateHUD(); }
   draw();
@@ -1193,13 +1877,24 @@ window.__game={
   state:function(){
     var share=(function(){var r=$("boardWrap").getBoundingClientRect();
       return {boardH:r.height,winH:window.innerHeight,ratio:r.height/window.innerHeight};})();
-    if(!G) return {mode:mode,role:role,phase:"menu",roomCode:roomCode,boardShare:share};
+    if(!G) return {mode:mode,role:role,phase:"menu",roomCode:roomCode,boardShare:share,
+      transport:transport,matchStarted:matchStarted,guestJoining:guestJoining,
+      guestMqttActive:guestMqttActive,guestMqttBroker:guestMqttBroker,
+      hostReconnecting:hostReconnecting,peerOpen:!!(peer&&peer.open),
+      peerDisconnected:!!(peer&&peer.disconnected),peerDestroyed:!!(peer&&peer.destroyed),
+      connOpen:!!(conn&&conn.open),
+      mqttReady:mqttClients.map(function(c){return !!(c&&c.ready);})};
     return {mode:mode,role:role,myIndex:myIndex,stage:G.stage,phase:G.phase,
       tray:{x:G.tray.x,y:G.tray.y},handles:JSON.parse(JSON.stringify(G.handles)),
       targets:JSON.parse(JSON.stringify(G.targets)),
       wobble:G.wobble,maxWobble:G.maxWobble,cherries:G.cherryCount,
       time:G.time,totalScore:G.totalScore,flops:G.flops,
-      cat:{x:G.cat.x},clearInfo:G.clearInfo,roomCode:roomCode,boardShare:share};
+      cat:{x:G.cat.x},clearInfo:G.clearInfo,roomCode:roomCode,boardShare:share,
+      transport:transport,matchStarted:matchStarted,guestJoining:guestJoining,
+      guestMqttActive:guestMqttActive,guestMqttBroker:guestMqttBroker,
+      hostReconnecting:hostReconnecting,peerOpen:!!(peer&&peer.open),
+      connOpen:!!(conn&&conn.open),
+      mqttReady:mqttClients.map(function(c){return !!(c&&c.ready);})};
   },
   startCPU:function(){ startLocalMode("cpu"); },
   startLocal:function(){ startLocalMode("local"); },
@@ -1214,8 +1909,21 @@ window.__game={
     G.handles=[{x:x-IDEAL_SEP/2,y:y},{x:x+IDEAL_SEP/2,y:y}];
     G.targets=[{x:x-IDEAL_SEP/2,y:y},{x:x+IDEAL_SEP/2,y:y}];
   },
-  createRoom:function(){ createRetries=0; createRoom(); },
-  joinRoom:function(code){ lastStateAt=0; lastEventSeqSeen=0; joinRoom(code); }
+  createRoom:function(code){ createRoom(code); },
+  joinRoom:function(code){ joinRoom(code,false); },
+  joinMqtt:function(code){ guestSkipPeer=true; joinRoom(code,false); },
+  setJoinWindowMs:function(ms){ joinWindowMs=ms; },
+  simulateDrop:function(){ if(peer) peer.disconnect(); },
+  simulateDestroy:function(){ if(peer) peer.destroy(); },
+  simulateReturn:function(){ onPageReturn(true); },
+  mqttEncodeConnect:function(id){ return Array.prototype.slice.call(mqttEncodeConnect(id)); },
+  mqttEncodePublish:function(topic,text){
+    return Array.prototype.slice.call(mqttEncodePublish(topic,text));
+  },
+  mqttParse:function(bytes){
+    var r=mqttParsePackets(new Uint8Array(bytes));
+    return {packets:r.packets,restLength:r.rest.length};
+  }
 };
 </script>
 </body>
